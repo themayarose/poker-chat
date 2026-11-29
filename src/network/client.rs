@@ -6,6 +6,8 @@ use std::error;
 use chrono::{Local, TimeDelta, DateTime};
 use serde::{Deserialize, Serialize};
 
+use rcgen::{generate_simple_self_signed, CertifiedKey};
+
 use uuid;
 
 use futures::{SinkExt, StreamExt};
@@ -18,6 +20,7 @@ use tokio;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, Connector, connect_async_tls_with_config, tungstenite, tungstenite::protocol::Message};
 
 use rustls::ClientConfig;
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::client::danger::{ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 
@@ -90,7 +93,7 @@ pub enum DisplayMessage {
 }
 
 #[derive(Debug)]
-struct AcceptAnyCert(Arc<CryptoProvider>);
+pub struct AcceptAnyCert(pub Arc<CryptoProvider>);
 
 impl ServerCertVerifier for AcceptAnyCert {
     fn verify_server_cert(
@@ -148,6 +151,9 @@ fn log<S1, S2>(title: S1, message: S2) where S1: Into<String>, S2: Into<String> 
 }
 
 fn make_config() -> Result<ClientConfig, Box<dyn error::Error>> {
+    let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec!["localhost".to_string()])?;
+    let cert_der = cert.der().clone();
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key));
     let provider = Arc::new(rustls::crypto::ring::default_provider());
 
     Ok(
@@ -155,7 +161,7 @@ fn make_config() -> Result<ClientConfig, Box<dyn error::Error>> {
             .with_safe_default_protocol_versions()?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider)))
-            .with_no_client_auth()
+            .with_client_auth_cert(vec![cert_der], key_der)?
     )
 }
 
