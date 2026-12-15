@@ -20,6 +20,7 @@ pub struct MainWindow {
 #[derive(PartialEq, Debug, Clone)]
 pub struct Input {
     pub server_is_running: bool,
+    pub seats: Option<[host_page::SeatItem; 9]>,
     pub selected_client: Option<usize>,
     pub clients_data: Vec<client::ClientData>,
     pub display_error: Option<AppError>,
@@ -182,6 +183,7 @@ impl Component for MainWindow {
             Page::Host => {
                 View::component::<HostPage>(host_page::Input {
                     server_is_running: input.server_is_running,
+                    seats: input.seats.clone(),
                 })
             },
             Page::Settings => {
@@ -192,6 +194,6 @@ impl Component for MainWindow {
 
         let navigation_view = self.get_navigation_view(input, context, frame);
 
-        context.with_titlebar(WindowBackdrop::Mica, titlebar, navigation_view)
+        context.with_titlebar(SystemBackdrop::Mica, titlebar, navigation_view)
     }
 }

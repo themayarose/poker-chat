@@ -5,8 +5,9 @@ use std::error;
 
 use chrono::{Local, TimeDelta, DateTime};
 use serde::{Deserialize, Serialize};
-
 use rcgen::{generate_simple_self_signed, CertifiedKey};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, Connector, connect_async_tls_with_config, tungstenite, tungstenite::protocol::Message, tungstenite::Bytes};
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 
 use uuid;
 
@@ -17,25 +18,24 @@ use tokio::sync::{mpsc, Mutex};
 use tokio::net::TcpStream;
 use tokio;
 
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, Connector, connect_async_tls_with_config, tungstenite, tungstenite::protocol::Message};
-
 use rustls::ClientConfig;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::client::danger::{ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 
 use crate::components::app::{self, App};
+use crate::network::auth;
 use crate::network::protocol::{ServerMessage, ClientMessage};
 use crate::helpers::error::AppError;
 
 #[derive(Debug)]
 pub struct Client {
     pub id: uuid::Uuid,
-    pub id_on_server: Mutex<Option<uuid::Uuid>>,
+    pub seat: Mutex<Option<usize>>,
     pub url: Mutex<Option<String>>,
     pub creation: Instant,
     pub connected: Mutex<bool>,
-    pub users: Mutex<HashMap<uuid::Uuid, User>>,
+    pub users: Mutex<HashMap<usize, User>>,
     pub display: Mutex<Vec<DisplayMessage>>,
     pub nickname: Mutex<String>,
 
@@ -47,11 +47,11 @@ pub struct Client {
 #[derive(Clone)]
 pub struct ClientData {
     pub id: uuid::Uuid,
-    pub id_on_server: Option<uuid::Uuid>,
+    pub seat: Option<usize>,
     pub creation: Instant,
     pub connected: bool,
     pub url: Option<String>,
-    pub users: HashMap<uuid::Uuid, User>,
+    pub users: HashMap<usize, User>,
     pub display: Vec<DisplayMessage>,
     pub nickname: String,
     pub tx: Option<mpsc::UnboundedSender<ClientMessage>>,
@@ -60,7 +60,7 @@ pub struct ClientData {
 impl PartialEq for ClientData {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id &&
-        self.id_on_server == other.id_on_server &&
+        self.seat == other.seat &&
         self.creation == other.creation &&
         self.connected == other.connected &&
         self.url == other.url &&
@@ -76,19 +76,43 @@ impl Debug for ClientData {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectionInfo {
+    pub url: String,
+    pub secret: String,
+}
+
+impl Into<String> for ConnectionInfo {
+    fn into(self) -> String {
+        let bytes: Bytes = rmp_serde::to_vec(&self).unwrap().into();
+        BASE64_STANDARD.encode(bytes)
+    }
+}
+
+impl TryFrom<String> for ConnectionInfo {
+    type Error = rmp_serde::decode::Error;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let bytes: Bytes = BASE64_STANDARD.decode(value)
+            .map_err(|_| rmp_serde::decode::Error::Syntax("Invalid connection info".to_string()))?.into();
+
+        rmp_serde::from_slice(bytes.as_slice())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Hash)]
 pub struct User {
-    pub id: uuid::Uuid,
+    pub seat: usize,
     pub nickname: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Hash)]
 pub enum DisplayMessage {
-    Text(DateTime<Local>, uuid::Uuid, String, String),
-    NowKnownAs(DateTime<Local>, uuid::Uuid, String, String),
+    Text(DateTime<Local>, usize, String, String),
+    NowKnownAs(DateTime<Local>, usize, String, String),
     NicknameTaken(DateTime<Local>, String),
-    Joined(DateTime<Local>, uuid::Uuid, String),
-    Left(DateTime<Local>, uuid::Uuid, String),
+    Joined(DateTime<Local>, usize, String),
+    Left(DateTime<Local>, usize, String),
     Pong(DateTime<Local>, TimeDelta),
 }
 
@@ -150,19 +174,20 @@ fn log<S1, S2>(title: S1, message: S2) where S1: Into<String>, S2: Into<String> 
     App::tx(window_msg);
 }
 
-fn make_config() -> Result<ClientConfig, Box<dyn error::Error>> {
+fn make_config() -> Result<(ClientConfig, auth::Fingerprint), Box<dyn error::Error>> {
     let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec!["localhost".to_string()])?;
     let cert_der = cert.der().clone();
+    let cert_fp = auth::fingerprint(cert_der.as_slice());
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key));
     let provider = Arc::new(rustls::crypto::ring::default_provider());
 
-    Ok(
+    Ok((
         ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider)))
             .with_client_auth_cert(vec![cert_der], key_der)?
-    )
+    , cert_fp))
 }
 
 impl Drop for Client {
@@ -173,9 +198,11 @@ impl Drop for Client {
 
 impl Client {
     pub fn new() -> Result<Arc<Self>, Box<dyn error::Error>> {
+        let (config, _fingerprint) = make_config()?;
+
         Ok(Arc::new(Client {
             id: uuid::Uuid::new_v4(),
-            id_on_server: None.into(),
+            seat: None.into(),
             url: None.into(),
             creation: Instant::now(),
             connected: false.into(),
@@ -184,14 +211,14 @@ impl Client {
             nickname: "".to_string().into(),
             tx: None.into(),
             sink: None.into(),
-            config: make_config()?,
+            config: config,
         }))
     }
 
     pub async fn get_data(&self) -> ClientData {
         ClientData {
             id: self.id,
-            id_on_server: self.id_on_server.lock().await.clone(),
+            seat: self.seat.lock().await.clone(),
             url: self.url.lock().await.clone(),
             creation: self.creation,
             connected: *self.connected.lock().await,
@@ -202,17 +229,15 @@ impl Client {
         }
     }
 
-    pub async fn run(&self, url: &String, nickname: &String) -> Result<app::Message, tungstenite::Error> {
+    pub async fn run(&self, url: &String, nickname: &String, _secret: &String) -> Result<app::Message, tungstenite::Error> {
         let (tx, mut rx) = mpsc::unbounded_channel::<ClientMessage>();
-
-        let url = if !url.starts_with("wss://") { "wss://".to_string() + url } else { url.to_owned() };
 
         *self.tx.lock().await = Some(tx);
 
         *self.url.lock().await = Some(url.to_owned());
 
         let (ws_stream, _) = connect_async_tls_with_config(
-            &url,
+            url,
             None,
             false,
             Some(Connector::Rustls(Arc::new(self.config.clone()))),
@@ -245,8 +270,8 @@ impl Client {
             match raw_msg {
                 Some(Ok(Message::Binary(data))) => {
                     let res = match data.try_into().map_err(|_| tungstenite::Error::ConnectionClosed)? {
-                        ServerMessage::Welcome(new_id) => {
-                            self.on_welcome(&new_id).await;
+                        ServerMessage::Welcome(seat) => {
+                            self.on_welcome(seat).await;
 
                             Ok(None)
                         },
@@ -277,6 +302,24 @@ impl Client {
                                 "Nickname not set"
                             )
                         ),
+                        ServerMessage::Smp2(_) => Err(
+                            AppError::err(
+                                "Server error",
+                                "Unexpected authentication message"
+                            )
+                        ),
+                        ServerMessage::Smp4(_) => Err(
+                            AppError::err(
+                                "Server error",
+                                "Unexpected authentication message"
+                            )
+                        ),
+                        ServerMessage::SeatTaken => Err(
+                            AppError::err(
+                                "Server error",
+                                "Seat is already taken"
+                            )
+                        ),
                     };
 
                     match res {
@@ -287,6 +330,7 @@ impl Client {
                         },
                         Err(window_err) => {
                             App::tx(window_err.into());
+                            Err(tungstenite::Error::AlreadyClosed)?;
                         },
                         Ok(None) => {},
                     }
@@ -311,25 +355,25 @@ impl Client {
         App::tx(app::Message::ClientShouldFlush(self.id));
     }
 
-    pub async fn on_welcome(&self, new_id: &uuid::Uuid) {
-        *self.id_on_server.lock().await = Some(new_id.clone());
+    pub async fn on_welcome(&self, seat: usize) {
+        *self.seat.lock().await = Some(seat.clone());
 
     }
 
     pub async fn on_current_users(&self, users: Vec<User>) -> Option<DisplayMessage> {
-        let users = users.iter().map(|u| (u.id, u.to_owned()));
+        let users = users.iter().map(|u| (u.seat, u.to_owned()));
 
         *self.users.lock().await = users.collect();
 
         None
     }
 
-    pub async fn on_nickname_change(&self, id: uuid::Uuid, new_nickname: &String) -> Result<Option<DisplayMessage>, AppError> {
+    pub async fn on_nickname_change(&self, seat: usize, new_nickname: &String) -> Result<Option<DisplayMessage>, AppError> {
         let old_nickname: String;
 
         {
             let mut guard = self.users.lock().await;
-            let user = guard.get_mut(&id)
+            let user = guard.get_mut(&seat)
                 .ok_or(
                     AppError::log(
                         "Unsynced userlist",
@@ -341,16 +385,16 @@ impl Client {
             user.nickname = new_nickname.clone();
         }
 
-        if let Some(server_id) = *self.id_on_server.lock().await && server_id == id {
+        if let Some(server_id) = *self.seat.lock().await && server_id == seat {
             *self.nickname.lock().await = new_nickname.clone();
         }
 
-        Ok(Some(DisplayMessage::NowKnownAs(Local::now(), id, old_nickname, new_nickname.clone())))
+        Ok(Some(DisplayMessage::NowKnownAs(Local::now(), seat, old_nickname, new_nickname.clone())))
     }
 
-    pub async fn on_text_message(&self, id: uuid::Uuid, text: &String) -> Result<Option<DisplayMessage>, AppError> {
-        self.users.lock().await.get(&id)
-            .map(|user| Some(DisplayMessage::Text(Local::now(), id.to_owned(), user.nickname.clone(), text.clone())))
+    pub async fn on_text_message(&self, seat: usize, text: &String) -> Result<Option<DisplayMessage>, AppError> {
+        self.users.lock().await.get(&seat)
+            .map(|user| Some(DisplayMessage::Text(Local::now(), seat.to_owned(), user.nickname.clone(), text.clone())))
             .ok_or(
                 AppError::log(
                     "Unsynced userlist",
@@ -361,19 +405,19 @@ impl Client {
 
     pub async fn on_user_joined(&self, user: User) -> Option<DisplayMessage> {
         let nickname = user.nickname.clone();
-        let id = user.id;
-        self.users.lock().await.insert(user.id, user);
+        let seat = user.seat;
+        self.users.lock().await.insert(user.seat, user);
 
-        Some(DisplayMessage::Joined(Local::now(), id, nickname))
+        Some(DisplayMessage::Joined(Local::now(), seat, nickname))
     }
 
-    pub async fn on_user_left(&self, id: uuid::Uuid) -> Result<Option<DisplayMessage>, AppError> {
-        self.users.lock().await.remove(&id)
-            .map(|user| Some(DisplayMessage::Left(Local::now(), id, user.nickname)))
+    pub async fn on_user_left(&self, seat: usize) -> Result<Option<DisplayMessage>, AppError> {
+        self.users.lock().await.remove(&seat)
+            .map(|user| Some(DisplayMessage::Left(Local::now(), seat, user.nickname)))
             .ok_or(
                 AppError::log(
                     "Unsynced userlist",
-                    "Received a left event from an unknown user"
+                    "Received a left event for an unknown user"
                 )
             )
     }
@@ -400,7 +444,7 @@ impl Client {
         *self.url.lock().await = None;
         *self.tx.lock().await = None;
         *self.sink.lock().await = None;
-        *self.id_on_server.lock().await = None;
+        *self.seat.lock().await = None;
         Some(())
     }
 

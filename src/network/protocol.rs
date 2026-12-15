@@ -4,10 +4,14 @@ use tokio_tungstenite::tungstenite::Bytes;
 
 use chrono::{DateTime, Local};
 
-use crate::network::client;
+use crate::network::{client, smp};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub enum ClientMessage {
+    // Auth only
+    Smp1(smp::Msg1),
+    Smp3(smp::Msg3),
+
     Join(String),
     SetNickname(String),
     SendMessage(String),
@@ -30,7 +34,7 @@ impl TryFrom<&Bytes> for ClientMessage {
 }
 
 impl ClientMessage {
-    pub fn forward(&self, from: &uuid::Uuid) -> Option<ServerMessage> {
+    pub fn forward(&self, from: usize) -> Option<ServerMessage> {
         match self {
             ClientMessage::SetNickname(nickname) => Some(ServerMessage::NicknameChanged(from.to_owned(), nickname.clone())),
             ClientMessage::SendMessage(message) => Some(ServerMessage::TextMessage(from.to_owned(), message.clone())),
@@ -44,13 +48,18 @@ impl ClientMessage {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub enum ServerMessage {
-    Welcome(uuid::Uuid),
-    NicknameChanged(uuid::Uuid, String),
-    TextMessage(uuid::Uuid, String),
-    UserLeft(uuid::Uuid),
+    // Auth only
+    Smp2(smp::Msg2),
+    Smp4(smp::Msg4),
+
+    Welcome(usize),
+    NicknameChanged(usize, String),
+    TextMessage(usize, String),
+    UserLeft(usize),
     UserJoined(client::User),
     CurrentUsers(Vec<client::User>),
     NicknameAlreadyTaken(String),
+    SeatTaken,
     Pong(chrono::DateTime<Local>),
     NoNicknameError,
 }

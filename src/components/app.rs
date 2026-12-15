@@ -1,5 +1,5 @@
+use std::array;
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 
 use tokio::sync::{Mutex, mpsc};
@@ -8,6 +8,7 @@ use uuid;
 
 use windows_reactor::*;
 
+use crate::components::host_page;
 use crate::components::main_window::{self, MainWindow};
 use crate::extensions::*;
 use crate::network::{client, server};
@@ -21,6 +22,7 @@ pub struct App {
     clients_data: Vec<client::ClientData>,
 
     server: Option<Arc<server::Server>>,
+    seats: Option<[host_page::SeatItem; 9]>,
     server_token: Option<CancellationToken>,
 
     error_queue: VecDeque<AppError>,
@@ -33,13 +35,14 @@ pub enum Message {
     ExternalMessageFailed(Arc<Mutex<mpsc::UnboundedReceiver<Message>>>),
 
     ServerConnected(Arc<server::Server>),
-    ServerClientDisconnected(SocketAddr),
+    ServerClientJoined(usize, String),
+    ServerClientDisconnected(usize),
     ServerDisconnected,
 
     ClientCreated(Arc<client::Client>),
     ClientRemoved(String),
     ClientSelected(Option<usize>),
-    ClientConnectionRequested(uuid::Uuid, String, String),
+    ClientConnectionRequested(uuid::Uuid, String, String, String),
     ClientDisconnected(uuid::Uuid),
     ClientShouldFlush(uuid::Uuid),
     ClientHasFlushed(client::ClientData),
@@ -73,6 +76,8 @@ impl App {
                 "SolidBackgroundFillColorBaseAltBrush",
                 "LayerOnMicaBaseAltFillColorDefaultBrush",
                 "CardStrokeColorDefaultBrush",
+                "OverlayCornerRadius",
+                "ControlCornerRadius",
             ];
 
             styles.iter()
@@ -155,6 +160,7 @@ impl Component for App {
             clients_data: vec![],
             selected_client: None,
             server: None,
+            seats: None,
             server_token: None,
             error_queue: VecDeque::new(),
             display_error: None,
@@ -174,10 +180,24 @@ impl Component for App {
 
             Message::ServerConnected(ws) => {
                 self.server = Some(ws.clone());
+                self.seats = Some(array::from_fn(|i| {
+                    let seat_info = (&ws).seats[i].clone();
+
+                    (seat_info, None)
+                }));
 
                 self.server_token = Some(context.spawn_future(ws.listen()));
             },
-            Message::ServerClientDisconnected(_addr) => {},
+            Message::ServerClientJoined(seat, nickname) => {
+                if let Some(ref mut seats) = self.seats {
+                    seats[seat].1 = Some(nickname);
+                }
+            },
+            Message::ServerClientDisconnected(seat) => {
+                if let Some(ref mut seats) = self.seats {
+                    seats[seat].1 = None;
+                }
+            },
             Message::ServerDisconnected => {
                 if let Some(token) = self.server_token.take() {
                     token.cancel();
@@ -186,6 +206,8 @@ impl Component for App {
                 if let Some(server) = self.server.take() {
                     context.spawn_future(server.shutdown());
                 }
+
+                self.seats = None;
             },
 
             Message::ClientCreated(client) => {
@@ -196,7 +218,7 @@ impl Component for App {
             Message::ClientSelected(index) => {
                 self.selected_client = index;
             },
-            Message::ClientConnectionRequested(id, url, nickname) => {
+            Message::ClientConnectionRequested(id, url, nickname, secret) => {
                 self.clients.iter_mut()
                     .find_map(|elem| if elem.0.id == id { Some(elem) } else { None })
                     .and_then(|client_info| {
@@ -205,11 +227,12 @@ impl Component for App {
 
                             let token = context.spawn_future_error(
                                 async move {
-                                    let result = copy.run(&url, &nickname).await;
+                                    let result = copy.run(&url, &nickname, &secret).await;
 
                                     if result.is_err() {
                                         copy.disconnect().await;
                                         App::tx(Message::ClientShouldFlush(id));
+                                        App::tx(Message::ClientDisconnected(id));
                                     }
 
                                     Ok(result?)
@@ -307,6 +330,7 @@ impl Component for App {
         View::component::<MainWindow>({
             main_window::Input {
                 selected_client: self.selected_client,
+                seats: self.seats.clone(),
                 clients_data: self.clients_data.clone(),
                 display_error: self.display_error.clone(),
                 server_is_running: self.server.is_some(),

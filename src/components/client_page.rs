@@ -7,6 +7,7 @@ use windows_reactor::*;
 use tokio::sync::mpsc;
 
 use crate::components::app::{self, App};
+use crate::network::client::ConnectionInfo;
 use crate::network::{client, protocol};
 use crate::helpers::typography::*;
 use crate::helpers::error::AppError;
@@ -14,7 +15,9 @@ use crate::helpers::error::AppError;
 pub struct ClientPage {
     id: uuid::Uuid,
     nickname: String,
-    server_url: String,
+    connection_string: String,
+    server_url: Option<String>,
+    secret: Option<String>,
     connection_tx: Option<mpsc::UnboundedSender<protocol::ClientMessage>>,
     message: String,
 }
@@ -42,28 +45,31 @@ impl PartialEq for Input {
     }
 }
 
-struct MessageContext(client::DisplayMessage, Option<uuid::Uuid>);
+struct MessageContext(client::DisplayMessage, Option<usize>);
 
 impl Into<View> for MessageContext {
     fn into(self) -> View {
-        let MessageContext(message, id_on_server) = self;
+        let MessageContext(message, my_seat) = self;
 
         let card_bg = App::get_brush("CardBackgroundFillColorSecondaryBrush");
         let highlight_bg = App::get_brush("AccentFillColorTertiaryBrush");
         let highlight_fg = App::get_brush("TextOnAccentFillColorPrimaryBrush");
+        let radius = App::get_radius("ControlCornerRadius");
 
         Border::new()
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .margin(Thickness::new(8.0, 8.0, 8.0, 8.0))
             .content(
                 match message {
-                    client::DisplayMessage::Text(now, id, nickname, content) => {
-                        let is_self = Some(id) == id_on_server;
+                    client::DisplayMessage::Text(now, seat, nickname, content) => {
+                        let is_self = Some(seat) == my_seat;
                         let highlight_bg = if is_self { highlight_bg } else { card_bg };
                         let highlight_fg = if is_self { highlight_fg } else { None };
                         let alignment = if is_self { HorizontalAlignment::Right } else { HorizontalAlignment::Left };
 
-                        let mut nickname = body_strong(nickname)
+                        let seat = seat + 1;
+
+                        let mut nickname = body_strong(format!("{nickname}@seat {seat}"))
                             .vertical_alignment(VerticalAlignment::Bottom)
                             .grid_row(0)
                             .grid_column(0);
@@ -86,7 +92,6 @@ impl Into<View> for MessageContext {
                         }
 
                         let mut border = Border::new()
-                            .corner_radius(4.0)
                             .horizontal_alignment(alignment)
                             .padding(12.0)
                             .content(
@@ -104,6 +109,10 @@ impl Into<View> for MessageContext {
 
                         if let Some(brush) = highlight_bg {
                             border = border.background(brush);
+                        }
+
+                        if let Some(radius) = radius {
+                            border = border.corner_radius(radius);
                         }
 
                         border.into()
@@ -136,7 +145,6 @@ impl Into<View> for MessageContext {
 
 fn control_message(now: DateTime<Local>, text: impl Into<String>) -> View {
     let mut border = Border::new()
-        .corner_radius(4.0)
         .horizontal_alignment(HorizontalAlignment::Center)
         .padding(8.0)
         .content(StackPanel::new().orientation(Orientation::Vertical).spacing(2.0)
@@ -150,12 +158,17 @@ fn control_message(now: DateTime<Local>, text: impl Into<String>) -> View {
         border = border.background(brush);
     }
 
+    if let Some(radius) = App::get_radius("ControlCornerRadius") {
+        border = border.corner_radius(radius);
+    }
+
     border.into()
 }
 
 impl ClientPage {
     pub fn get_content(&self, input: &<Self as Component>::Input, context: &mut ViewContext<Self>) -> View {
-        let url = &self.server_url.clone();
+        let connection_string = &self.connection_string.clone();
+        let can_connect = !input.data.connected && self.secret.is_some() && self.server_url.is_some();
 
         let connect = StackPanel::new()
             .grid_row(0)
@@ -180,13 +193,13 @@ impl ClientPage {
                     .into(),
                 TextBox::new()
                     .vertical_alignment(VerticalAlignment::Top)
-                    .text(url)
+                    .text(connection_string)
                     .is_enabled(!input.data.connected)
                     .on_text_changed(context.callback(|it: Rc<str>| Message::PreConnectionUrlChanged(it.to_string())))
                     .into(),
                 Button::new()
                     .on_click(context.message(Message::RequestConnection))
-                    .is_enabled(!input.data.connected)
+                    .is_enabled(can_connect)
                     .content("Connect")
                     .into(),
                 Button::new()
@@ -224,17 +237,17 @@ impl ClientPage {
         let messages: Vec<KeyedView> = input.data.display.iter()
             .cloned()
             .enumerate()
-            .map(|(i, m)| KeyedView::new(i, MessageContext(m, input.data.id_on_server)))
+            .map(|(i, m)| KeyedView::new(i, MessageContext(m, input.data.seat)))
             .collect();
 
         let chat_bg = App::get_brush("LayerOnMicaBaseAltFillColorDefaultBrush");
         let chat_border = App::get_brush("CardStrokeColorDefaultBrush");
+        let radius = App::get_radius("OverlayCornerRadius");
 
         let mut list = Border::new()
             .grid_row(0)
             .grid_column_span(2)
             .border_thickness(1.0)
-            .corner_radius(4.0)
             .padding(0.0)
             .content(
                 ScrollView::new()
@@ -249,6 +262,10 @@ impl ClientPage {
         if let Some(brush) = chat_border {
             list = list.border_brush(brush);
 
+        }
+
+        if let Some(radius) = radius {
+            list = list.corner_radius(radius);
         }
 
         Grid::new()
@@ -297,7 +314,9 @@ impl Component for ClientPage {
         ClientPage {
             id: input.data.id,
             nickname: input.data.nickname.clone(),
-            server_url: input.data.url.clone().unwrap_or("".into()),
+            server_url: input.data.url.clone(),
+            connection_string: "".into(),
+            secret: None,
             connection_tx: input.data.tx.clone(),
             message: "".into(),
         }
@@ -309,18 +328,24 @@ impl Component for ClientPage {
 
     fn update(&mut self, message: Self::Message, _context: &ComponentContext<Self>) {
         match message {
-            Message::PreConnectionUrlChanged(url) => {
-                self.server_url = url;
+            Message::PreConnectionUrlChanged(connection_string) => {
+                self.connection_string = connection_string.clone();
+
+                if let Ok(conn_info) = ConnectionInfo::try_from(connection_string) {
+                    self.server_url = Some(conn_info.url.clone());
+                    self.secret = Some(conn_info.secret.clone());
+                }
             },
             Message::PreConnectionNicknameChanged(nickname) => {
                 self.nickname = nickname;
             },
             Message::RequestConnection => {
-                let id = self.id;
-                let nickname = self.nickname.clone();
-                let url = self.server_url.clone();
+                if let Some(url) = self.server_url.clone() && let Some(secret) = self.secret.clone() {
+                    let id = self.id;
+                    let nickname = self.nickname.clone();
 
-                app::App::tx(app::Message::ClientConnectionRequested(id, url, nickname));
+                    app::App::tx(app::Message::ClientConnectionRequested(id, url, nickname, secret));
+                }
             },
             Message::TextChanged(msg) => {
                 self.message = msg;
@@ -361,10 +386,18 @@ impl Component for ClientPage {
 
     fn view(&self, input: &Self::Input, context: &mut ViewContext<Self>) -> View {
         let nickname = &input.data.nickname;
+        let seat = input.data.seat.and_then(|s| Some(s + 1));
         let url = input.data.url.clone().unwrap_or("no url".to_string());
 
-        let title = if input.data.connected { format!("{nickname}@{url}") }
-            else { "(disconnected)".into() };
+        let title = if input.data.connected {
+            let seat_status = match seat {
+                Some(seat) => format!("on seat {seat}"),
+                None => "unseated".into(),
+            };
+
+            format!("{nickname} {seat_status} at {url}")
+        }
+        else { "(disconnected)".into() };
 
         let tag = input.data.id.to_string();
 

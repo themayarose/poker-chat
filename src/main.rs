@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 #![feature(str_as_str)]
+#![feature(option_reference_flattening)]
 
 use winapi::um::wincon::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows_core;

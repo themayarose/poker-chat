@@ -78,7 +78,7 @@ impl Component for PlayPage {
                 Message::RemoveClient(id)
             }))
             .keyed_tab_items(clients)
-            .tooltip("")
+            // .tooltip("")
             .into()
     }
 }

@@ -6,7 +6,7 @@ fn main() {
     builder()
         .filters([
             "Microsoft.UI.Xaml.Application",
-            "Microsoft.UI.Xaml.Application::{Resources, RequestedTheme}",
+            "Microsoft.UI.Xaml.Application::{Resources, RequestedTheme, Current}",
             "Microsoft.UI.Xaml.IApplicationFactory",
             "Microsoft.UI.Xaml.IApplicationStatics",
             "Microsoft.UI.Xaml.IDependencyObjectFactory",
