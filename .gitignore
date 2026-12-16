@@ -5,5 +5,11 @@
 /WinAppSDKDownloader
 /windows-rs
 /winmd
+/dist
 src/helpers/bindings.rs
 Cargo.lock
+*.msix
+Package.appxmanifest
+
+# Development certificate
+devcert.pfx
