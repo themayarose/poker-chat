@@ -1,4 +1,5 @@
 use std::fmt::Debug;
+use std::ops::Deref;
 use std::{collections::HashMap, sync::Arc};
 use std::time::Instant;
 use std::error;
@@ -24,7 +25,7 @@ use rustls::client::danger::{ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 
 use crate::components::app::{self, App};
-use crate::network::auth;
+use crate::network::{auth, smp};
 use crate::network::protocol::{ServerMessage, ClientMessage};
 use crate::helpers::error::AppError;
 
@@ -42,6 +43,7 @@ pub struct Client {
     pub tx: Mutex<Option<mpsc::UnboundedSender<ClientMessage>>>,
     sink: Mutex<Option<SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>>>,
     config: ClientConfig,
+    fingerprint: auth::Fingerprint,
 }
 
 #[derive(Clone)]
@@ -190,6 +192,20 @@ fn make_config() -> Result<(ClientConfig, auth::Fingerprint), Box<dyn error::Err
     , cert_fp))
 }
 
+async fn recv_server_message(ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> Result<ServerMessage, auth::AuthError> {
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Binary(bytes))) => {
+                return ServerMessage::try_from(bytes).map_err(|_| auth::AuthError::Malformed);
+            },
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {},
+            Some(Ok(Message::Close(_))) | None => return Err(auth::AuthError::Closed),
+            Some(Ok(_)) => return Err(auth::AuthError::NotBinary),
+            Some(Err(e)) => return Err(e.into()),
+        }
+    }
+}
+
 impl Drop for Client {
     fn drop(&mut self) {
        println!("Client dropped");
@@ -198,7 +214,7 @@ impl Drop for Client {
 
 impl Client {
     pub fn new() -> Result<Arc<Self>, Box<dyn error::Error>> {
-        let (config, _fingerprint) = make_config()?;
+        let (config, fingerprint) = make_config()?;
 
         Ok(Arc::new(Client {
             id: uuid::Uuid::new_v4(),
@@ -211,7 +227,8 @@ impl Client {
             nickname: "".to_string().into(),
             tx: None.into(),
             sink: None.into(),
-            config: config,
+            config,
+            fingerprint,
         }))
     }
 
@@ -229,19 +246,23 @@ impl Client {
         }
     }
 
-    pub async fn run(&self, url: &String, nickname: &String, _secret: &String) -> Result<app::Message, tungstenite::Error> {
+    pub async fn run(&self, url: &String, nickname: &String, secret: &String) -> Result<app::Message, tungstenite::Error> {
         let (tx, mut rx) = mpsc::unbounded_channel::<ClientMessage>();
 
         *self.tx.lock().await = Some(tx);
 
         *self.url.lock().await = Some(url.to_owned());
 
-        let (ws_stream, _) = connect_async_tls_with_config(
+        let (mut ws_stream, _) = connect_async_tls_with_config(
             url,
             None,
             false,
             Some(Connector::Rustls(Arc::new(self.config.clone()))),
         ).await?;
+
+        tokio::time::timeout(auth::TIMEOUT, self.authenticate(&mut ws_stream, secret))
+            .await
+            .unwrap_or(Err(auth::AuthError::Timeout))?;
 
         *self.connected.lock().await = true;
 
@@ -250,9 +271,6 @@ impl Client {
         *self.sink.lock().await = Some(sink);
 
         *self.nickname.lock().await = nickname.clone();
-
-        self.send_join(nickname).await
-            .ok_or(tungstenite::Error::ConnectionClosed)?;
 
         self.request_flush();
 
@@ -351,6 +369,36 @@ impl Client {
         }
     }
 
+    async fn authenticate(&self, ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>, secret: &String) -> Result<(), auth::AuthError> {
+        let binding = match ws.get_ref() {
+            MaybeTlsStream::Rustls(tls) => {
+                let (_, client_connection) = tls.get_ref();
+                auth::ChannelBinding::new(client_connection.deref(), self.fingerprint)?
+            },
+            _ => return Err(auth::AuthError::Tls("not a rustls connection")),
+        };
+
+        let secret = binding.secret(auth::Role::Initiator, secret.as_bytes())?;
+
+        let (initiator, msg1) = smp::AwaitingMsg2::start(&secret);
+        ws.send(Message::Binary(ClientMessage::Smp1(msg1).into())).await?;
+
+        let msg2 = match recv_server_message(ws).await? {
+            ServerMessage::Smp2(msg2) => msg2,
+            _ => return Err(auth::AuthError::UnexpectedMessage),
+        };
+
+        let (initiator, msg3) = initiator.on_msg2(msg2)?;
+        ws.send(Message::Binary(ClientMessage::Smp3(msg3).into())).await?;
+
+        let msg4 = match recv_server_message(ws).await? {
+            ServerMessage::Smp4(msg4) => msg4,
+            _ => return Err(auth::AuthError::UnexpectedMessage),
+        };
+
+        if initiator.on_msg4(msg4)? { Ok(()) } else { Err(auth::AuthError::SecretMismatch) }
+    }
+
     pub fn request_flush(&self) {
         App::tx(app::Message::ClientShouldFlush(self.id));
     }
@@ -420,10 +468,6 @@ impl Client {
                     "Received a left event for an unknown user"
                 )
             )
-    }
-
-    pub async fn send_join(&self, nickname: &String) -> Option<()> {
-        self.send(ClientMessage::Join(nickname.clone())).await
     }
 
     pub async fn send_text(&self, text: &String) -> Option<()> {

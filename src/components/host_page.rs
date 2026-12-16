@@ -4,6 +4,7 @@ use std::rc::Rc;
 use windows_reactor::*;
 
 use clipboard_rs::{Clipboard, ClipboardContext};
+use local_ip_address;
 
 use crate::components::app;
 use crate::extensions::component_context_ext::HasCancelMessage;
@@ -93,11 +94,15 @@ impl HostPage {
             ]),
         };
 
+        let has_player = nickname.is_some();
+
         let connection_string = seat_info.connection_string.clone();
 
         ListViewItem::new()
+            .margin(0.0)
             .content(
                 Grid::new()
+                    .margin(8.0)
                     .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
                     .rows([GridLength::Auto, GridLength::Auto])
                     .children([
@@ -121,6 +126,7 @@ impl HostPage {
                             .grid_column(2)
                             .grid_row(0)
                             .grid_row_span(2)
+                            .is_enabled(!has_player)
                             .on_click(context.callback(move |_| Message::CopyConnString(connection_string.clone())))
                             .content(
                                 StackPanel::new()
@@ -153,8 +159,12 @@ impl Component for HostPage {
     type Message = Message;
 
     fn create(_input: &Self::Input, _context: &ComponentContext<Self>) -> Self {
+        let local_ip = local_ip_address::local_ip()
+            .and_then(|ip| Ok(ip.to_string()))
+            .unwrap_or("127.0.0.1".into());
+
         HostPage {
-            url: "127.0.0.1:12345".into(),
+            url: format!("{local_ip}:59959"),
         }
     }
 
@@ -197,7 +207,7 @@ impl Component for HostPage {
                 .margin(Thickness::new(0.0, 0.0, 0.0, 8.0))
                 .grid_row(0)
                 .into(),
-            body("URL:")
+            body("IP and port:")
                 .grid_row(1)
                 .into(),
             TextBox::new()

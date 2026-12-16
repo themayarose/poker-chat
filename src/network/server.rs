@@ -1,18 +1,24 @@
 use std::fmt::Debug;
+use std::ops::Deref;
+use std::sync::OnceLock;
 use std::{collections::HashSet, sync::Arc};
 use std::net::SocketAddr;
 use std::{array, error};
 
+use rand::SeedableRng;
 use rand::distr::{Alphanumeric, SampleString};
 
+use rand::rngs::StdRng;
 use rcgen::{generate_simple_self_signed, CertifiedKey};
 use regex::regex;
-use tokio_tungstenite::accept_hdr_async;
+use tokio_rustls::server::TlsStream;
+use tokio_tungstenite::{WebSocketStream, accept_hdr_async};
 use tokio_util::sync::CancellationToken;
 use uuid;
 use tokio_tungstenite::{tungstenite::protocol::Message, tungstenite};
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_rustls::TlsAcceptor;
+use urlencoding;
 
 use futures::{SinkExt, StreamExt, TryFutureExt, TryStreamExt};
 
@@ -25,6 +31,7 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 
 use crate::components::app::{self, App};
+use crate::network::smp;
 use crate::network::{protocol::{self, ServerMessage}, client, auth};
 use crate::tokio_handle;
 
@@ -35,6 +42,7 @@ pub struct Server {
 
     acceptor: TlsAcceptor,
     clients: Mutex<[Option<Client>; 9]>,
+    fingerprint: auth::Fingerprint,
 
     tasks: Mutex<Vec<CancellationToken>>,
 
@@ -48,10 +56,23 @@ pub struct SeatInfo {
 }
 
 const SECRET_SIZE: usize = 32;
+static RNG: OnceLock<&'static dyn rustls::crypto::SecureRandom> = OnceLock::new();
 
 impl SeatInfo {
     fn new(url: &String, number: usize) -> SeatInfo {
-        let secret = Alphanumeric.sample_string(&mut rand::rng(), SECRET_SIZE);
+        let rng = *RNG.get_or_init(|| rustls::crypto::ring::default_provider().secure_random);
+
+        let mut seed = [0u8; 8];
+
+        let mut rng = match rng.fill(&mut seed) {
+            Ok(_) => {
+                let seed = u64::from_be_bytes(seed);
+                StdRng::seed_from_u64(seed)
+            },
+            Err(_) => rand::make_rng(),
+        };
+
+        let secret = Alphanumeric.sample_string(&mut rng, SECRET_SIZE);
         let seat_number = number + 1;
 
         let connection_info = client::ConnectionInfo {
@@ -170,10 +191,24 @@ fn make_acceptor() -> Result<(TlsAcceptor, auth::Fingerprint), Box<dyn error::Er
     Ok((TlsAcceptor::from(Arc::new(config)), cert_fp))
 }
 
+async fn recv_client_message(ws: &mut WebSocketStream<TlsStream<TcpStream>>) -> Result<protocol::ClientMessage, auth::AuthError> {
+    loop {
+        match ws.next().await {
+            Some(Ok(Message::Binary(bytes))) => {
+                return protocol::ClientMessage::try_from(&bytes).map_err(|_| auth::AuthError::Malformed);
+            },
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {},
+            Some(Ok(Message::Close(_))) | None => return Err(auth::AuthError::Closed),
+            Some(Ok(_)) => return Err(auth::AuthError::NotBinary),
+            Some(Err(e)) => return Err(e.into()),
+        }
+    }
+}
+
 impl Server {
     pub async fn new(url: String) -> Result<Arc<Self>, Box<dyn error::Error>> {
         let listener = TcpListener::bind(&url).await?;
-        let (acceptor, _fingerprint) = make_acceptor()?;
+        let (acceptor, fingerprint) = make_acceptor()?;
 
         let clients: [Option<Client>; 9] = [const { None }; 9];
 
@@ -181,6 +216,7 @@ impl Server {
             id: uuid::Uuid::new_v4(),
             clients: clients.into(),
             seats: array::from_fn(|i| SeatInfo::new(&url, i)),
+            fingerprint,
             acceptor,
             listener,
             tasks: vec![].into(),
@@ -245,17 +281,32 @@ impl Server {
             },
         };
 
+        let (_, server_connection) = tls.get_ref();
+
+        let binding = match auth::ChannelBinding::new(server_connection.deref(), self.fingerprint) {
+            Ok(binding) => binding,
+            Err(e) => {
+                log(format!("Rejected {addr}: {e}"));
+                return;
+            },
+        };
+
         let mut requested_seat: Option<usize> = None;
+        let mut requested_nickname: Option<String> = None;
 
         let callback = |request: &Request, response: Response| {
             let uri = request.uri().path();
 
-            if let Some(captures) = regex!(r"^\/(\d)$").captures(uri) {
-                if let Some(seat_match) = captures.get(1) {
+            if let Some(captures) = regex!(r"^\/(\d)/(.*)$").captures(uri) {
+                if let Some(seat_match) = captures.get(1) && let Some(nick_match) = captures.get(2) {
                     let seat = (&uri[seat_match.range()]).parse::<usize>();
+                    let nick = urlencoding::decode(&uri[nick_match.range()])
+                        .map_err(|_| response.clone().map(|_| Some("Invalid nickname.".to_string())))?
+                        .to_string();
 
                     if let Ok(seat) = seat && seat >= 1 && seat <= 9 {
                         requested_seat.get_or_insert(seat - 1);
+                        requested_nickname.get_or_insert(nick);
 
                         return Ok(response);
                     }
@@ -287,7 +338,18 @@ impl Server {
             return;
         }
 
-        // try to authenticate here
+        let secret = self.seats[seat].secret.clone();
+
+        let authenticated = tokio::time::timeout(auth::TIMEOUT, self.authenticate(&mut ws, &binding, &secret))
+            .await
+            .unwrap_or(Err(auth::AuthError::Timeout));
+
+        if let Err(e) = authenticated {
+            // UI: tell the host that someone failed to authenticate. `e` says why.
+            // SecretMismatch means wrong secret OR man in the middle, not one of them.
+            err(format!("Authentication failed for {addr}: {e}"));
+            return;
+        }
 
         let (tx, mut rx) = mpsc::unbounded_channel::<protocol::ServerMessage>();
 
@@ -306,14 +368,26 @@ impl Server {
 
         let _ = self.send_to(seat, ServerMessage::Welcome(seat)).await;
 
+        let nickname = match requested_nickname {
+            Some(nick) => nick,
+            None => {
+                log(format!("Nickname failed for seat {seat} with addr {addr}."));
+                return;
+            },
+        };
+
+        if self.on_user_joined(seat, &nickname).await.is_none() {
+            App::tx(app::Message::ServerClientDisconnected(seat));
+
+            log(format!("Disconnected: Seat {seat} request already taken nickname."));
+            return;
+        }
+
         let process_source = source.try_for_each(async |msg| {
             if let Message::Binary(msg) = &msg {
                 match msg.try_into() {
                     Ok(client_msg) => {
                         let result = match &client_msg {
-                            protocol::ClientMessage::Join(nickname) => {
-                                self.on_user_joined(seat, nickname).await
-                            },
                             protocol::ClientMessage::SetNickname(nickname) => {
                                 self.on_user_set_nickname(seat, nickname, &client_msg).await;
 
@@ -372,6 +446,29 @@ impl Server {
         self.clients.lock().await
             .get_mut(seat)
             .map(|seat: &mut Option<Client>| *seat = None);
+    }
+
+    async fn authenticate(&self, ws: &mut WebSocketStream<TlsStream<TcpStream>>, binding: &auth::ChannelBinding, secret: &String) -> Result<(), auth::AuthError> {
+        let secret = binding.secret(auth::Role::Responder, secret.as_bytes())?;
+
+        let msg1 = match recv_client_message(ws).await? {
+            protocol::ClientMessage::Smp1(msg1) => msg1,
+            _ => return Err(auth::AuthError::UnexpectedMessage),
+        };
+
+        let (responder, msg2) = smp::AwaitingMsg3::on_msg1(&secret, msg1)?;
+        ws.send(Message::Binary(ServerMessage::Smp2(msg2).into())).await?;
+
+        let msg3 = match recv_client_message(ws).await? {
+            protocol::ClientMessage::Smp3(msg3) => msg3,
+            _ => return Err(auth::AuthError::UnexpectedMessage),
+        };
+
+        // Msg4 is sent even when the secrets differ, so the client finds out too.
+        let (msg4, equal) = responder.on_msg3(msg3)?;
+        ws.send(Message::Binary(ServerMessage::Smp4(msg4).into())).await?;
+
+        if equal { Ok(()) } else { Err(auth::AuthError::SecretMismatch) }
     }
 
     async fn try_change_nickname(&self, seat: usize, nickname: &String) -> Option<()> {

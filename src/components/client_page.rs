@@ -2,6 +2,7 @@ use std::rc::Rc;
 
 use chrono::{self, DateTime, Local};
 
+use clipboard_rs::{Clipboard, ClipboardContext};
 use windows_reactor::*;
 
 use tokio::sync::mpsc;
@@ -28,6 +29,7 @@ pub enum Message {
     PreConnectionUrlChanged(String),
     RequestConnection,
     TextChanged(String),
+    PasteConnString,
     SendText,
     Quit,
     Err(AppError),
@@ -168,7 +170,7 @@ fn control_message(now: DateTime<Local>, text: impl Into<String>) -> View {
 impl ClientPage {
     pub fn get_content(&self, input: &<Self as Component>::Input, context: &mut ViewContext<Self>) -> View {
         let connection_string = &self.connection_string.clone();
-        let can_connect = !input.data.connected && self.secret.is_some() && self.server_url.is_some();
+        let can_connect = !input.data.connected && self.secret.is_some() && self.server_url.is_some() && !self.nickname.is_empty();
 
         let connect = StackPanel::new()
             .grid_row(0)
@@ -189,13 +191,26 @@ impl ClientPage {
                     .is_enabled(!input.data.connected)
                     .on_text_changed(context.callback(|it: Rc<str>| Message::PreConnectionNicknameChanged(it.to_string())))
                     .into(),
-                body("URL:")
+                body("Connection string:")
                     .into(),
-                TextBox::new()
-                    .vertical_alignment(VerticalAlignment::Top)
-                    .text(connection_string)
-                    .is_enabled(!input.data.connected)
-                    .on_text_changed(context.callback(|it: Rc<str>| Message::PreConnectionUrlChanged(it.to_string())))
+                Grid::new()
+                    .columns([GridLength::STAR, GridLength::Auto])
+                    .column_spacing(8.0)
+                    .children([
+                        TextBox::new()
+                            .grid_column(0)
+                            .vertical_alignment(VerticalAlignment::Top)
+                            .text(connection_string)
+                            .is_enabled(!input.data.connected)
+                            .on_text_changed(context.callback(|it: Rc<str>| Message::PreConnectionUrlChanged(it.to_string())))
+                            .into(),
+                        Button::new()
+                            .grid_column(1)
+                            .content(FontIcon::new().glyph("\u{E77F}"))
+                            .on_click(context.message(Message::PasteConnString))
+                            .is_enabled(!input.data.connected)
+                            .tooltip("Paste from clipboard"),
+                    ])
                     .into(),
                 Button::new()
                     .on_click(context.message(Message::RequestConnection))
@@ -326,7 +341,7 @@ impl Component for ClientPage {
        self.connection_tx = input.data.tx.clone();
     }
 
-    fn update(&mut self, message: Self::Message, _context: &ComponentContext<Self>) {
+    fn update(&mut self, message: Self::Message, context: &ComponentContext<Self>) {
         match message {
             Message::PreConnectionUrlChanged(connection_string) => {
                 self.connection_string = connection_string.clone();
@@ -343,12 +358,21 @@ impl Component for ClientPage {
                 if let Some(url) = self.server_url.clone() && let Some(secret) = self.secret.clone() {
                     let id = self.id;
                     let nickname = self.nickname.clone();
+                    let encoded_nickname = urlencoding::encode(nickname.as_str()).to_string();
+                    let url = format!("{url}/{encoded_nickname}");
 
                     app::App::tx(app::Message::ClientConnectionRequested(id, url, nickname, secret));
                 }
             },
             Message::TextChanged(msg) => {
                 self.message = msg;
+            },
+            Message::PasteConnString => {
+                if let Ok(ctx) = ClipboardContext::new() {
+                    if let Ok(text) = ctx.get_text() {
+                        let _ = context.sender().send(Message::PreConnectionUrlChanged(text));
+                    }
+                }
             },
             Message::SendText => {
                 if let Some(tx) = self.connection_tx.clone() {

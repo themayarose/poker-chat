@@ -12,7 +12,6 @@ pub enum ClientMessage {
     Smp1(smp::Msg1),
     Smp3(smp::Msg3),
 
-    Join(String),
     SetNickname(String),
     SendMessage(String),
     Ping(DateTime<Local>),
